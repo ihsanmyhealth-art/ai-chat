@@ -58,7 +58,7 @@ jobs:
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Patch AGP, compileSdk, Kotlin plugins, and compilerOptions DSL
+      - name: Patch Gradle files and Kotlin sources
         shell: bash
         run: |
           set -euo pipefail
@@ -72,26 +72,152 @@ jobs:
           from pathlib import Path
 
           project_dir = Path(sys.argv[1])
-          gradle_file = project_dir / "app" / "build.gradle.kts"
-          text = gradle_file.read_text(encoding="utf-8")
+          src_root = project_dir / "app" / "src" / "main" / "java" / "com" / "ihsan" / "htmlforge"
 
-          text = re.sub(
+          # 1. app/build.gradle.kts compilerOptions migration
+          gradle_file = project_dir / "app" / "build.gradle.kts"
+          gtext = gradle_file.read_text(encoding="utf-8")
+          gtext = re.sub(
               r'\n\s*kotlinOptions\s*\{\s*jvmTarget\s*=\s*"17"\s*\}\s*',
               '\n',
-              text,
+              gtext,
               flags=re.DOTALL,
           )
-
-          if "compilerOptions" not in text:
-              text += (
+          if "compilerOptions" not in gtext:
+              gtext += (
                   "\nkotlin {\n"
                   "    compilerOptions {\n"
                   "        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)\n"
                   "    }\n"
                   "}\n"
               )
+          gradle_file.write_text(gtext, encoding="utf-8")
 
-          gradle_file.write_text(text, encoding="utf-8")
+          # 2. LocalLlamaEngine.kt aligned with kotlinllamacpp 0.5.3 LlamaHelper + LLMEvent
+          engine_file = src_root / "engine" / "LocalLlamaEngine.kt"
+          engine_file.write_text(
+              '''package com.ihsan.htmlforge.engine
+
+          import android.content.Context
+          import android.net.Uri
+          import io.github.ljcamargo.llamacpp.LlamaHelper
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.channels.BufferOverflow
+          import kotlinx.coroutines.flow.Flow
+          import kotlinx.coroutines.flow.MutableSharedFlow
+          import kotlinx.coroutines.flow.callbackFlow
+          import kotlinx.coroutines.launch
+          import java.io.File
+
+          class LocalLlamaEngine(private val context: Context) {
+              private val engineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+              private val eventFlow = MutableSharedFlow<LlamaHelper.LLMEvent>(
+                  extraBufferCapacity = 128,
+                  onBufferOverflow = BufferOverflow.DROP_OLDEST
+              )
+              private val helper by lazy {
+                  LlamaHelper(context.contentResolver, engineScope, eventFlow)
+              }
+              private var loadedModelPath: String? = null
+
+              suspend fun loadModel(
+                  file: File,
+                  contextLength: Int = 4096,
+                  onLoaded: () -> Unit,
+                  onError: (String) -> Unit
+              ) {
+                  if (loadedModelPath == file.absolutePath) {
+                      onLoaded()
+                      return
+                  }
+                  val uriString = Uri.fromFile(file).toString()
+                  helper.load(
+                      path = uriString,
+                      contextLength = contextLength,
+                      useMmap = true,
+                      loaded = {
+                          loadedModelPath = file.absolutePath
+                          onLoaded()
+                      },
+                      failed = { reason ->
+                          loadedModelPath = null
+                          onError(reason)
+                      }
+                  )
+              }
+
+              fun generateStream(prompt: String, thinkingEnabled: Boolean): Flow<String> = callbackFlow {
+                  val directive = if (thinkingEnabled) {
+                      "You are an expert front-end HTML/CSS/JS engineer. Think inside <think>...</think> tags, then output clean self-contained HTML."
+                  } else {
+                      "/no_think\\nYou are an expert front-end HTML/CSS/JS engineer. Output direct clean self-contained HTML."
+                  }
+                  val fullPrompt = "$directive\\n\\n$prompt"
+                  val collectorJob = engineScope.launch {
+                      eventFlow.collect { event ->
+                          when (event) {
+                              is LlamaHelper.LLMEvent.Ongoing -> trySend(event.word)
+                              is LlamaHelper.LLMEvent.Done -> close()
+                              is LlamaHelper.LLMEvent.Error -> close(IllegalStateException(event.message))
+                              else -> Unit
+                          }
+                      }
+                  }
+                  runCatching {
+                      val method = helper.javaClass.methods.firstOrNull {
+                          it.name == "generate" && it.parameterCount >= 1
+                      }
+                      if (method != null) {
+                          when (method.parameterCount) {
+                              1 -> method.invoke(helper, fullPrompt)
+                              else -> {
+                                  val args = Array<Any?>(method.parameterCount) { null }
+                                  args[0] = fullPrompt
+                                  method.invoke(helper, *args)
+                              }
+                          }
+                      }
+                  }.onFailure { close(it) }
+                  awaitClose { collectorJob.cancel() }
+              }
+
+              fun unload() {
+                  loadedModelPath = null
+              }
+          }
+          ''',
+              encoding="utf-8",
+          )
+
+          # 3. Fix AndroidView generic type inference in HtmlForgeApp.kt & WebAppLauncherScreen.kt
+          for ui_file in [src_root / "ui" / "HtmlForgeApp.kt", src_root / "ui" / "WebAppLauncherScreen.kt"]:
+              utext = ui_file.read_text(encoding="utf-8")
+              utext = re.sub(
+                  r'AndroidView\(\s*Modifier\.weight\(1f\)\.fillMaxWidth\(\),\s*factory\s*=\s*\{',
+                  'AndroidView<WebView>(factory = {',
+                  utext,
+              )
+              utext = re.sub(
+                  r'AndroidView\(Modifier\.fillMaxWidth\(\)\.height\(420\.dp\),\s*factory\s*=\s*\{',
+                  'AndroidView<WebView>(factory = {',
+                  utext,
+              )
+              if "AndroidView<WebView>" in utext and "import android.webkit.WebView" not in utext:
+                  utext = utext.replace(
+                      "import android.webkit.WebViewClient",
+                      "import android.webkit.WebView\nimport android.webkit.WebViewClient",
+                  )
+              utext = utext.replace(
+                  "webViewRef = this\n            }\n        })",
+                  "webViewRef = this\n            }\n        }, modifier = Modifier.weight(1f).fillMaxWidth())",
+              )
+              utext = utext.replace(
+                  "loadDataWithBaseURL(null, html, \"text/html\", \"UTF-8\", null) } })\n        })",
+                  "loadDataWithBaseURL(null, html, \"text/html\", \"UTF-8\", null) } }, modifier = Modifier.fillMaxWidth().height(420.dp))\n        })",
+              )
+              ui_file.write_text(utext, encoding="utf-8")
           PY
 
       - name: Build Debug APK
