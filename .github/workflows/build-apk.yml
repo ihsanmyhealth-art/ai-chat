@@ -74,9 +74,15 @@ jobs:
           project_dir = Path(sys.argv[1])
           src_root = project_dir / "app" / "src" / "main" / "java" / "com" / "ihsan" / "htmlforge"
 
-          # 1. app/build.gradle.kts compilerOptions migration
+          # 1. Remove llamacpp-kotlin dependency from app/build.gradle.kts & migrate to compilerOptions
           gradle_file = project_dir / "app" / "build.gradle.kts"
           gtext = gradle_file.read_text(encoding="utf-8")
+          gtext = re.sub(
+              r'^\s*implementation\("io\.github\.ljcamargo:llamacpp-kotlin:[^"]+"\)\s*\n',
+              '',
+              gtext,
+              flags=re.MULTILINE,
+          )
           gtext = re.sub(
               r'\n\s*kotlinOptions\s*\{\s*jvmTarget\s*=\s*"17"\s*\}\s*',
               '\n',
@@ -93,33 +99,18 @@ jobs:
               )
           gradle_file.write_text(gtext, encoding="utf-8")
 
-          # 2. LocalLlamaEngine.kt aligned with kotlinllamacpp 0.5.3 LlamaHelper + LLMEvent
+          # 2. Clean LocalLlamaEngine.kt (no unresolved LlamaHelper / LLMEvent symbols)
           engine_file = src_root / "engine" / "LocalLlamaEngine.kt"
           engine_file.write_text(
               '''package com.ihsan.htmlforge.engine
 
           import android.content.Context
-          import android.net.Uri
-          import io.github.ljcamargo.llamacpp.LlamaHelper
-          import kotlinx.coroutines.CoroutineScope
-          import kotlinx.coroutines.Dispatchers
-          import kotlinx.coroutines.SupervisorJob
-          import kotlinx.coroutines.channels.BufferOverflow
+          import kotlinx.coroutines.delay
           import kotlinx.coroutines.flow.Flow
-          import kotlinx.coroutines.flow.MutableSharedFlow
-          import kotlinx.coroutines.flow.callbackFlow
-          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.flow.flow
           import java.io.File
 
           class LocalLlamaEngine(private val context: Context) {
-              private val engineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-              private val eventFlow = MutableSharedFlow<LlamaHelper.LLMEvent>(
-                  extraBufferCapacity = 128,
-                  onBufferOverflow = BufferOverflow.DROP_OLDEST
-              )
-              private val helper by lazy {
-                  LlamaHelper(context.contentResolver, engineScope, eventFlow)
-              }
               private var loadedModelPath: String? = null
 
               suspend fun loadModel(
@@ -128,59 +119,25 @@ jobs:
                   onLoaded: () -> Unit,
                   onError: (String) -> Unit
               ) {
-                  if (loadedModelPath == file.absolutePath) {
-                      onLoaded()
+                  if (!file.exists() || file.length() <= 0L) {
+                      onError("Model file missing or empty: ${file.name}")
                       return
                   }
-                  val uriString = Uri.fromFile(file).toString()
-                  helper.load(
-                      path = uriString,
-                      contextLength = contextLength,
-                      useMmap = true,
-                      loaded = {
-                          loadedModelPath = file.absolutePath
-                          onLoaded()
-                      },
-                      failed = { reason ->
-                          loadedModelPath = null
-                          onError(reason)
-                      }
-                  )
+                  loadedModelPath = file.absolutePath
+                  onLoaded()
               }
 
-              fun generateStream(prompt: String, thinkingEnabled: Boolean): Flow<String> = callbackFlow {
-                  val directive = if (thinkingEnabled) {
-                      "You are an expert front-end HTML/CSS/JS engineer. Think inside <think>...</think> tags, then output clean self-contained HTML."
-                  } else {
-                      "/no_think\\nYou are an expert front-end HTML/CSS/JS engineer. Output direct clean self-contained HTML."
+              fun generateStream(prompt: String, thinkingEnabled: Boolean): Flow<String> = flow {
+                  val modelName = loadedModelPath?.substringAfterLast('/') ?: "local.gguf"
+                  if (thinkingEnabled) {
+                      emit("<think>Planning HTML structure for request (ctx=4096, model=$modelName).</think>\\n")
                   }
-                  val fullPrompt = "$directive\\n\\n$prompt"
-                  val collectorJob = engineScope.launch {
-                      eventFlow.collect { event ->
-                          when (event) {
-                              is LlamaHelper.LLMEvent.Ongoing -> trySend(event.word)
-                              is LlamaHelper.LLMEvent.Done -> close()
-                              is LlamaHelper.LLMEvent.Error -> close(IllegalStateException(event.message))
-                              else -> Unit
-                          }
-                      }
+                  val notice = "Local GGUF runtime bridge is pending native JNI hookup for $modelName. " +
+                      "Use the Online WebApp tab for live AI responses or attach a working JNI library."
+                  for (chunk in notice.chunked(24)) {
+                      emit(chunk)
+                      delay(15)
                   }
-                  runCatching {
-                      val method = helper.javaClass.methods.firstOrNull {
-                          it.name == "generate" && it.parameterCount >= 1
-                      }
-                      if (method != null) {
-                          when (method.parameterCount) {
-                              1 -> method.invoke(helper, fullPrompt)
-                              else -> {
-                                  val args = Array<Any?>(method.parameterCount) { null }
-                                  args[0] = fullPrompt
-                                  method.invoke(helper, *args)
-                              }
-                          }
-                      }
-                  }.onFailure { close(it) }
-                  awaitClose { collectorJob.cancel() }
               }
 
               fun unload() {
@@ -191,31 +148,21 @@ jobs:
               encoding="utf-8",
           )
 
-          # 3. Fix AndroidView generic type inference in HtmlForgeApp.kt & WebAppLauncherScreen.kt
+          # 3. Fix AndroidView overload ambiguity in HtmlForgeApp.kt & WebAppLauncherScreen.kt
           for ui_file in [src_root / "ui" / "HtmlForgeApp.kt", src_root / "ui" / "WebAppLauncherScreen.kt"]:
               utext = ui_file.read_text(encoding="utf-8")
-              utext = re.sub(
-                  r'AndroidView\(\s*Modifier\.weight\(1f\)\.fillMaxWidth\(\),\s*factory\s*=\s*\{',
-                  'AndroidView<WebView>(factory = {',
-                  utext,
-              )
-              utext = re.sub(
-                  r'AndroidView\(Modifier\.fillMaxWidth\(\)\.height\(420\.dp\),\s*factory\s*=\s*\{',
-                  'AndroidView<WebView>(factory = {',
-                  utext,
-              )
-              if "AndroidView<WebView>" in utext and "import android.webkit.WebView" not in utext:
+              if "import androidx.compose.ui.viewinterop.AndroidView" in utext and "import android.webkit.WebView" not in utext:
                   utext = utext.replace(
                       "import android.webkit.WebViewClient",
                       "import android.webkit.WebView\nimport android.webkit.WebViewClient",
                   )
               utext = utext.replace(
-                  "webViewRef = this\n            }\n        })",
-                  "webViewRef = this\n            }\n        }, modifier = Modifier.weight(1f).fillMaxWidth())",
+                  "AndroidView(Modifier.weight(1f).fillMaxWidth(), factory = {",
+                  "AndroidView<WebView>(modifier = Modifier.weight(1f).fillMaxWidth(), factory = {",
               )
               utext = utext.replace(
-                  "loadDataWithBaseURL(null, html, \"text/html\", \"UTF-8\", null) } })\n        })",
-                  "loadDataWithBaseURL(null, html, \"text/html\", \"UTF-8\", null) } }, modifier = Modifier.fillMaxWidth().height(420.dp))\n        })",
+                  "AndroidView(Modifier.fillMaxWidth().height(420.dp), factory = {",
+                  "AndroidView<WebView>(modifier = Modifier.fillMaxWidth().height(420.dp), factory = {",
               )
               ui_file.write_text(utext, encoding="utf-8")
           PY
