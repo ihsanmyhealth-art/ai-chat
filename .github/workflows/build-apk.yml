@@ -58,13 +58,40 @@ jobs:
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Patch AGP, compileSdk, and Kotlin plugins
+      - name: Patch AGP, compileSdk, Kotlin plugins, and compilerOptions DSL
         shell: bash
         run: |
           set -euo pipefail
           sed -i 's/id("com.android.application") version "8.7.3"/id("com.android.application") version "8.9.1"/' "$PROJECT_DIR/build.gradle.kts"
           sed -i 's/version "2.0.21"/version "2.3.20"/g' "$PROJECT_DIR/build.gradle.kts"
           sed -i 's/compileSdk = 35/compileSdk = 36/' "$PROJECT_DIR/app/build.gradle.kts"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          gradle_file = Path("${PROJECT_DIR}") / "app" / "build.gradle.kts"
+          text = gradle_file.read_text(encoding="utf-8")
+
+          text = re.sub(
+              r'\n\s*kotlinOptions\s*\{\s*jvmTarget\s*=\s*"17"\s*\}\s*',
+              '\n',
+              text,
+              flags=re.DOTALL,
+          )
+
+          if "compilerOptions" not in text:
+              text += (
+                  "\nimport org.jetbrains.kotlin.gradle.dsl.JvmTarget\n\n"
+                  "kotlin {\n"
+                  "    compilerOptions {\n"
+                  "        jvmTarget.set(JvmTarget.JVM_17)\n"
+                  "    }\n"
+                  "}\n"
+              )
+
+          gradle_file.write_text(text, encoding="utf-8")
+          PY
 
       - name: Build Debug APK
         shell: bash
