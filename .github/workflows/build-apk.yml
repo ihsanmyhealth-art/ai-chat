@@ -66,11 +66,13 @@ jobs:
           sed -i 's/version "2.0.21"/version "2.3.20"/g' "$PROJECT_DIR/build.gradle.kts"
           sed -i 's/compileSdk = 35/compileSdk = 36/' "$PROJECT_DIR/app/build.gradle.kts"
 
-          python3 - <<'PY'
-          from pathlib import Path
+          python3 - "$PROJECT_DIR" <<'PY'
           import re
+          import sys
+          from pathlib import Path
 
-          gradle_file = Path("${PROJECT_DIR}") / "app" / "build.gradle.kts"
+          project_dir = Path(sys.argv[1])
+          gradle_file = project_dir / "app" / "build.gradle.kts"
           text = gradle_file.read_text(encoding="utf-8")
 
           text = re.sub(
@@ -82,10 +84,9 @@ jobs:
 
           if "compilerOptions" not in text:
               text += (
-                  "\nimport org.jetbrains.kotlin.gradle.dsl.JvmTarget\n\n"
-                  "kotlin {\n"
+                  "\nkotlin {\n"
                   "    compilerOptions {\n"
-                  "        jvmTarget.set(JvmTarget.JVM_17)\n"
+                  "        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)\n"
                   "    }\n"
                   "}\n"
               )
