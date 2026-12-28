@@ -1,1 +1,82 @@
-   
+name: Build PocketCoder Debug APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract ZIP folder and locate project root
+        id: prepare
+        run: |
+          set -euo pipefail
+          ZIP_PATH=$(find . -maxdepth 2 -name "*.zip" ! -path "./.git/*" | head -n 1 || true)
+          if [ -n "$ZIP_PATH" ]; then
+            echo "Extracting $ZIP_PATH..."
+            rm -rf _build_src
+            mkdir -p _build_src
+            unzip -o "$ZIP_PATH" -d _build_src
+            if [ -f "_build_src/settings.gradle.kts" ]; then
+              PROJECT_DIR="$PWD/_build_src"
+            else
+              SUBDIR=$(find _build_src -maxdepth 3 -name "settings.gradle.kts" -exec dirname {} \; | head -n 1 || true)
+              if [ -z "$SUBDIR" ]; then
+                echo "Error: settings.gradle.kts not found inside ZIP."
+                exit 1
+              fi
+              PROJECT_DIR="$PWD/$SUBDIR"
+            fi
+          else
+            PROJECT_DIR="$PWD"
+          fi
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Using project root: $PROJECT_DIR"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android Platform, Build-Tools, NDK & CMake
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.31.1"
+
+      - name: Clone llama.cpp
+        run: |
+          PROJECT_DIR="${{ steps.prepare.outputs.dir }}"
+          mkdir -p "$PROJECT_DIR/app/src/main/cpp/third_party"
+          if [ ! -d "$PROJECT_DIR/app/src/main/cpp/third_party/llama.cpp" ]; then
+            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$PROJECT_DIR/app/src/main/cpp/third_party/llama.cpp"
+          fi
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build Debug APK
+        working-directory: ${{ steps.prepare.outputs.dir }}
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketCoder-debug-apk
+          path: ${{ steps.prepare.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
