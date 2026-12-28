@@ -58,11 +58,12 @@ jobs:
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Patch AGP and compileSdk for androidx.core 1.18.0
+      - name: Patch AGP, compileSdk, and Kotlin plugins
         shell: bash
         run: |
           set -euo pipefail
           sed -i 's/id("com.android.application") version "8.7.3"/id("com.android.application") version "8.9.1"/' "$PROJECT_DIR/build.gradle.kts"
+          sed -i 's/version "2.0.21"/version "2.3.20"/g' "$PROJECT_DIR/build.gradle.kts"
           sed -i 's/compileSdk = 35/compileSdk = 36/' "$PROJECT_DIR/app/build.gradle.kts"
 
       - name: Build Debug APK
